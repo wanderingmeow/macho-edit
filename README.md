@@ -19,9 +19,25 @@ A CLI tool to modify Mach-O binary dependencies. Uses LIEF.
 # Using uv (recommended)
 uv add .
 
+# (Optional) Install test dependencies
+uv sync --group test
+
 # Or using pip
 pip install lief
 ```
+
+## Development
+
+This repo includes macOS integration tests that compile real Mach-O fixtures with `clang`
+and validate `macho-edit` against actual single-arch and FAT/universal binaries.
+
+```bash
+uv run pytest
+```
+
+Notes:
+- Tests skip automatically on non-macOS systems or if `clang` is unavailable.
+- Test fixtures are built/cached under `tests/fixtures/build/`.
 
 ## Usage
 
@@ -34,13 +50,14 @@ python3 main.py list /path/to/fat_binary --arch x86_64  # For specific architect
 ### Add Library Dependency
 ```bash
 python3 main.py add /path/to/binary /path/to/library.dylib
-python3 main.py add /path/to/binary /path/to/library.dylib --arch arm64  # For FAT binaries
+python3 main.py add /path/to/binary /path/to/library.dylib --arch arm64  # For FAT binaries (slice-only)
 ```
 
 ### Remove Library Dependency
 ```bash
 python3 main.py remove /path/to/binary library_name
 python3 main.py remove /path/to/binary library_name --exact  # Exact match
+python3 main.py remove /path/to/fat_binary library_name --arch x86_64  # For FAT binaries (slice-only)
 ```
 
 ### Show Binary Information
@@ -94,6 +111,9 @@ python3 main.py info fat_binary --arch arm64
 ```
 
 Supported architectures: `x86_64`, `arm64`, `arm64e`, `x86`, `arm`
+
+When operating on FAT/universal binaries with `--arch`, modifications are applied only to
+the targeted slice and other slices are preserved.
 
 ## Security Research Use Cases
 

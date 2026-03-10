@@ -12,6 +12,7 @@ import argparse
 import sys
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
@@ -67,12 +68,25 @@ class MachOModifier:
         self.backup_path: Optional[Path] = None
         self.binary: Optional[lief.MachO.Binary] = None
         self.fat_binary: Optional[lief.MachO.FatBinary] = None
+        self.is_fat: bool = False
+        self.selected_arch: Optional[str] = None
+        self.last_exit_code: ExitCode = ExitCode.SUCCESS
+
+    def _set_error(self, code: ExitCode) -> None:
+        self.last_exit_code = code
+
+    def ensure_loaded(self) -> bool:
+        """Ensure the binary is loaded without resetting selection."""
+        if self.binary is not None and self.fat_binary is not None:
+            return True
+        return self.load()
 
     def load(self) -> bool:
         """Load and parse the Mach-O binary"""
         try:
             if not self.binary_path.exists():
                 print(f"Error: Binary file not found: {self.binary_path}")
+                self._set_error(ExitCode.ERROR_INVALID_BINARY)
                 return False
 
             # Parse the binary
@@ -80,6 +94,7 @@ class MachOModifier:
 
             if self.fat_binary is None:
                 print(f"Error: Unable to parse binary: {self.binary_path}")
+                self._set_error(ExitCode.ERROR_INVALID_BINARY)
                 return False
 
             # Handle both single and fat binaries
@@ -92,10 +107,14 @@ class MachOModifier:
                 self.is_fat = False
                 self.binary = self.fat_binary
 
+            self.selected_arch = None
+            self._set_error(ExitCode.SUCCESS)
+
             return True
 
         except Exception as e:
             print(f"Error loading binary: {e}")
+            self._set_error(ExitCode.ERROR_INVALID_BINARY)
             return False
 
     def create_backup(self) -> bool:
@@ -109,6 +128,7 @@ class MachOModifier:
             return True
         except Exception as e:
             print(f"Error creating backup: {e}")
+            self._set_error(ExitCode.ERROR_PERMISSION)
             return False
 
     def restore_backup(self) -> bool:
@@ -125,55 +145,148 @@ class MachOModifier:
         """Get list of architectures in the binary"""
         if not self.is_fat:
             cpu_type = self.binary.header.cpu_type
-            return [str(cpu_type).split(".")[-1]]
+            return [str(cpu_type).split(".")[-1].lower()]
 
         arches = []
         for i in range(self.fat_binary.size):
             binary = self.fat_binary.at(i)
             cpu_type = binary.header.cpu_type
-            arches.append(str(cpu_type).split(".")[-1])
+            arches.append(str(cpu_type).split(".")[-1].lower())
         return arches
 
     def select_architecture(self, arch: Optional[str] = None) -> bool:
         """Select a specific architecture from FAT binary"""
         if not self.is_fat:
+            self.selected_arch = None
             return True
 
         try:
             if arch is None:
                 # Select first architecture by default
                 self.binary = self.fat_binary.at(0)
+                arches = self.get_architectures()
+                self.selected_arch = arches[0] if arches else None
                 return True
 
             # Map architecture name to CPU type
             cpu_map = {
                 "x86_64": lief.MachO.Header.CPU_TYPE.X86_64,
-                "arm64": lief.MachO.Header.CPU_TYPE.AIR64,
-                "arm64e": lief.MachO.Header.CPU_TYPE.AIR64,
+                "arm64": lief.MachO.Header.CPU_TYPE.ARM64,
+                "arm64e": lief.MachO.Header.CPU_TYPE.ARM64,
                 "x86": lief.MachO.Header.CPU_TYPE.X86,
                 "arm": lief.MachO.Header.CPU_TYPE.ARM,
             }
 
-            cpu_type = cpu_map.get(arch.lower())
+            want_arch = arch.lower()
+            cpu_type = cpu_map.get(want_arch)
             if cpu_type is None:
                 print(f"Error: Unknown architecture '{arch}'")
+                self._set_error(ExitCode.ERROR_ARCHITECTURE)
                 return False
 
-            self.binary = self.fat_binary.take(cpu_type)
-            if self.binary is None:
-                print(f"Error: Architecture '{arch}' not found in binary")
-                return False
+            # Prefer scanning slices + at(i) over take(): take() has been
+            # observed to trigger low-level errors in some LIEF builds.
+            for i in range(self.fat_binary.size):
+                b = self.fat_binary.at(i)
+                if b.header.cpu_type == cpu_type:
+                    self.binary = b
+                    self.selected_arch = want_arch
+                    return True
+
+            print(f"Error: Architecture '{arch}' not found in binary")
+            self._set_error(ExitCode.ERROR_ARCHITECTURE)
+            return False
+
+        except Exception as e:
+            print(f"Error selecting architecture: {e}")
+            self._set_error(ExitCode.ERROR_ARCHITECTURE)
+            return False
+
+    def _write_modified_binary(self, arch: Optional[str]) -> bool:
+        """Write modified binary to disk.
+
+        For FAT binaries with an explicit architecture selection, this method
+        preserves untouched slices by rebuilding a new universal binary using
+        the backup as the source of the unmodified slices.
+        """
+        try:
+            if not self.is_fat:
+                self.binary.write(str(self.binary_path))
+                return True
+
+            # No explicit arch: let LIEF write the full FAT binary
+            if not arch:
+                self.fat_binary.write(str(self.binary_path))
+                return True
+
+            # If no backup is present, fall back to LIEF's full write
+            if not (self.backup_path and self.backup_path.exists()):
+                self.fat_binary.write(str(self.binary_path))
+                return True
+
+            import tempfile
+
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                modified_thin = td_path / f"modified_{arch}.thin"
+                self.binary.write(str(modified_thin))
+
+                slice_paths: List[Path] = []
+                for a in self.get_architectures():
+                    if a == arch:
+                        slice_paths.append(modified_thin)
+                        continue
+                    extracted = td_path / f"orig_{a}.thin"
+                    proc = subprocess.run(
+                        [
+                            "lipo",
+                            "-extract",
+                            a,
+                            str(self.backup_path),
+                            "-output",
+                            str(extracted),
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if proc.returncode != 0:
+                        print(f"Error extracting slice '{a}': {proc.stderr.strip()}")
+                        self._set_error(ExitCode.ERROR_GENERAL)
+                        return False
+                    slice_paths.append(extracted)
+
+                proc = subprocess.run(
+                    [
+                        "lipo",
+                        "-create",
+                        "-output",
+                        str(self.binary_path),
+                        *[str(p) for p in slice_paths],
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode != 0:
+                    print(f"Error creating universal binary: {proc.stderr.strip()}")
+                    self._set_error(ExitCode.ERROR_GENERAL)
+                    return False
 
             return True
 
         except Exception as e:
-            print(f"Error selecting architecture: {e}")
+            print(f"Error writing binary: {e}")
+            self._set_error(ExitCode.ERROR_GENERAL)
             return False
 
-    def add_library(self, library_path: str, weak: bool = False) -> bool:
+    def add_library(
+        self, library_path: str, weak: bool = False, arch: Optional[str] = None
+    ) -> bool:
         """Add a new library dependency to the binary"""
         try:
             if not self.load():
+                return False
+
+            if not self.select_architecture(arch):
                 return False
 
             # Check if library already exists
@@ -181,6 +294,7 @@ class MachOModifier:
             for lib in self.binary.libraries:
                 if lib.name == lib_name or lib.name == library_path:
                     print(f"Library '{lib_name}' already exists in binary")
+                    self._set_error(ExitCode.ERROR_LIBRARY_EXISTS)
                     return False
 
             # Create backup before modification
@@ -198,29 +312,35 @@ class MachOModifier:
             if new_command is None:
                 print("Error: Failed to add library")
                 self.restore_backup()
+                self._set_error(ExitCode.ERROR_GENERAL)
                 return False
 
             # Rebuild and write the binary
-            if self.is_fat:
-                # For FAT binaries, we need to update the specific architecture
-                self.fat_binary.write(str(self.binary_path))
-            else:
-                self.binary.write(str(self.binary_path))
+            if not self._write_modified_binary(arch.lower() if arch else None):
+                self.restore_backup()
+                return False
 
             print(f"Successfully added library: {library_path}")
             if self.backup_path:
                 print(f"Backup created: {self.backup_path}")
+            self._set_error(ExitCode.SUCCESS)
             return True
 
         except Exception as e:
             print(f"Error adding library: {e}")
             self.restore_backup()
+            self._set_error(ExitCode.ERROR_GENERAL)
             return False
 
-    def remove_library(self, library_name: str, exact_match: bool = False) -> bool:
+    def remove_library(
+        self, library_name: str, exact_match: bool = False, arch: Optional[str] = None
+    ) -> bool:
         """Remove a library dependency from the binary"""
         try:
             if not self.load():
+                return False
+
+            if not self.select_architecture(arch):
                 return False
 
             # Find the library to remove
@@ -237,6 +357,7 @@ class MachOModifier:
 
             if library_to_remove is None:
                 print(f"Library '{library_name}' not found in binary")
+                self._set_error(ExitCode.ERROR_LIBRARY_NOT_FOUND)
                 return False
 
             # Create backup before modification
@@ -248,25 +369,27 @@ class MachOModifier:
             if not self.binary.remove(library_to_remove):
                 print("Error: Failed to remove library")
                 self.restore_backup()
+                self._set_error(ExitCode.ERROR_GENERAL)
                 return False
 
             # Rebuild and write the binary
-            if self.is_fat:
-                self.fat_binary.write(str(self.binary_path))
-            else:
-                self.binary.write(str(self.binary_path))
+            if not self._write_modified_binary(arch.lower() if arch else None):
+                self.restore_backup()
+                return False
 
             print(f"Successfully removed library: {library_to_remove.name}")
+            self._set_error(ExitCode.SUCCESS)
             return True
 
         except Exception as e:
             print(f"Error removing library: {e}")
             self.restore_backup()
+            self._set_error(ExitCode.ERROR_GENERAL)
             return False
 
     def list_libraries(self) -> List[LibraryInfo]:
         """List all library dependencies"""
-        if not self.load():
+        if not self.ensure_loaded():
             return []
 
         libraries = []
@@ -288,7 +411,7 @@ class MachOModifier:
 
     def get_binary_info(self) -> BinaryInfo:
         """Get comprehensive information about the binary"""
-        if not self.load():
+        if not self.ensure_loaded():
             return None
 
         # Get library info
@@ -329,7 +452,7 @@ class MachOModifier:
         validation = {"valid": False, "issues": [], "warnings": [], "info": {}}
 
         try:
-            if not self.load():
+            if not self.ensure_loaded():
                 validation["issues"].append("Failed to load binary")
                 return validation
 
@@ -548,14 +671,16 @@ Examples:
                 print("No library dependencies found")
 
         elif args.command == "add":
-            if not modifier.add_library(args.library, weak=args.weak):
-                sys.exit(ExitCode.ERROR_LIBRARY_EXISTS.value)
+            if not modifier.add_library(args.library, weak=args.weak, arch=arch):
+                sys.exit(modifier.last_exit_code.value)
 
         elif args.command == "remove":
             if not modifier.remove_library(
-                args.library, exact_match=getattr(args, "exact", False)
+                args.library,
+                exact_match=getattr(args, "exact", False),
+                arch=arch,
             ):
-                sys.exit(ExitCode.ERROR_LIBRARY_NOT_FOUND.value)
+                sys.exit(modifier.last_exit_code.value)
 
         elif args.command == "info":
             if not modifier.load():
